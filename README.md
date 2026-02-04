@@ -1,4 +1,4 @@
-# Low-Level Mindset: Demystifying the "Magic"
+# Under the Hood: Demystifying the "Magic"
 
 A technical documentation project that transforms seemingly magical computer behaviors into understandable logic.
 
@@ -20,6 +20,7 @@ Understanding the physical layer:
 - CPU-hardware interface (GPIO, I2C/SPI, memory-mapped I/O, DMA, interrupts)
 - Microcontrollers: bare-metal programming without an OS
 - Memory protection: privilege levels, MMU, page tables, syscalls, exceptions
+- PCI, GPU, video programming, and Widevine DRM
 
 ### 2. Operating Systems (`2_os/`)
 How the OS manages and orchestrates resources:
@@ -34,9 +35,8 @@ User-level applications that still require low-level understanding:
 - Async patterns and event loops
 - Video players and media pipelines
 - Terminal emulators and PTY handling
-- Database internals (query execution, storage engines)
-- Memory allocators and garbage collectors
-- Debuggers and profilers
+- GPU libraries and graphics stacks
+- Windowing systems (X11, Wayland)
 
 ### 4. Example Code (`src/`)
 Working implementations that demonstrate concepts in practice.
