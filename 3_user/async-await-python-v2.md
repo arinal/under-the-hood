@@ -60,7 +60,7 @@ fetch(42)  # Runs start to finish, no way to pause
 ```python
 async def fetch(user_id):
     print(f"Fetching {user_id}")
-    await asyncio.sleep(1)      # ← Suspension point
+    await asyncio.sleep(1)      # ← Checkpoint
     print("Done")
     return f"User {user_id}"
 ```
@@ -76,21 +76,25 @@ class FetchStateMachine:
     def send(self, value):
         if self.state == 0:
             print(f"Fetching {self.user_id}")
-            self.state = 1
-            return asyncio.sleep(1)  # Doesn't block, just return
-                                     # Return where? Since it's called by event loop
-                                     # It returns to the event loop
+            self.state = 1               # Move to next state
+            return asyncio.sleep(1)      # Return control to event loop
+                                         # The function doesn't "suspend" or "pause"
+                                         # It simply RETURNS, giving control back
 
         elif self.state == 1:
+            # Next time send() is called, we resume from here
             print("Done")
             raise StopIteration(f"User {self.user_id}")  # Done
 ```
 
 **Key points:**
-- Each `await` is a suspension point
+- Each `await` is a **checkpoint** where the function returns control
 - State machine saves all variables (parameters, locals)
-- `send()` advances to next suspension point
+- `send()` is called to advance to the next checkpoint
+- **await = change state + return**. Next time `send()` is called, execution resumes from the new state
 - `StopIteration` exception = function returned
+
+**Note:** This state machine object is what's called a **coroutine**. When you call `fetch(42)` without `await`, you get back this coroutine object - the state machine itself. Nothing has executed yet! You need to call `send()` on it to actually run the code.
 
 ---
 
@@ -150,20 +154,20 @@ while True:
         process(data)
 ```
 
-**Key insight:** `epoll.poll()` only returns ready file descriptors. Efficient O(1) operation.
+**Key insight:** `epoll.poll()` only returns ready file descriptors. When **any** of the registered file descriptors becomes ready, the blocking thread is immediately resumed. Efficient O(1) operation.
 
 **How it works:**
 
 ```
 User space:              Kernel:
-epoll.register(fd=3) ──▶ Interest list: [fd=3, fd=5]
+epoll.register(fd=3)     Interest list: [fd=3, fd=5]
 epoll.register(fd=5)     Ready list: []
 epoll.poll() ───────────▶ Block thread, watch FDs
                          │
                          │ [Network packet arrives for fd=3]
                          │
                          ├─▶ Move fd=3 to ready list
-                         └─▶ Wake thread
+                         └─▶ Wake thread immediately
 
 ◀──── Returns: [(3, READ)]
 ```
@@ -179,18 +183,22 @@ But the concept is the same: efficient I/O multiplexing.
 
 ## 3. Event Loop: The Coordinator
 
-The event loop is the runtime that ties everything together. It contains:
+The event loop is the runtime that ties everything together.
+
+### Overview: What the Event Loop Contains
 
 1. **Ready queue** (`ready`) - Callbacks ready to run right now
-2. **Scheduled queue** (`scheduled`, sometimes called "sleepers queue") - Callbacks scheduled for the future (timers)
+2. **Scheduled queue** (`scheduled`) - Callbacks scheduled for the future (timers)
 3. **epoll** (`selector`) - Watches file descriptors for I/O readiness
 4. **A loop** - Runs continuously, coordinating all the above
 
 **Obviously, this is why it's called "event loop"!** It loops, handling events (I/O ready, timers expired, callbacks ready).
 
-Let's see how it works.
+Let's see how it works by following the execution flow.
 
-### The Bootstrap
+---
+
+### Step 1: Bootstrap with asyncio.run()
 
 ```python
 # Note, main is an async function.
@@ -206,15 +214,13 @@ async def main():
 ```python
 def run(coro):  # ← coro(utine) is the main() return value from above!
     # 1. Create event loop
-    loop = EventLoop()  # Creates empty ready queue
+    loop = EventLoop()
 
     # 2. Wrap coroutine in Task
-    task = Task(coro, loop)  # ← Wrapping main()
+    task = Task(coro, loop) 
 
     # 3. Bootstrap: Add first callback
-    loop.ready.append(task.step)  # ← Stores the METHOD, not the Task!
-                                    # ready holds callbacks (functions to call)
-                                    # task.step is a bound method (bounded with the task instance)
+    loop.ready.append(task.step)  # ← ready queue is [task.step]
 
     # 4. Run the loop
     loop.run_forever()
@@ -223,90 +229,54 @@ def run(coro):  # ← coro(utine) is the main() return value from above!
     return task.result()
 ```
 
-### The Task
+**Important distinction: Task vs Coroutine**
 
-A Task wraps a coroutine and manages its execution:
+- **Coroutine** = The state machine object with a `.send()` method
+  - Created by calling an `async def` function: `coro = fetch()`
+  - Has states (0, 1, 2...) and local variables
+  - Advances via `coro.send(value)` which returns the next awaitable (a Future or another coroutine) or raises `StopIteration`
 
-```python
-class Task:
-    def step(self):
-        try:
-            # Advance coroutine
-            result = self.coro.send(None)
+- **Task** = A wrapper around a coroutine that integrates with the event loop
+  - Created by `Task(coro, loop)`
+  - Has a `step()` method that calls `coro.send()` and handles the result
+  - Registers callbacks on Futures to reschedule itself when I/O completes
+  - Stores the final result when the coroutine completes
 
-            # Coroutine suspended? (returned a Future)
-            if isinstance(result, Future):
-                # When Future completes, run step again
-                result.add_done_callback(self.step)
+**Why both?** The coroutine doesn't know about the event loop. The Task bridges the gap - it advances the coroutine and coordinates with the event loop's ready queue and Future callbacks.
 
-        except StopIteration as e:
-            # Coroutine finished!
-            self.result = e.value
-            self.done = True
-```
+---
 
-**Key point:** The ready queue stores **bound methods**, not Task objects:
-
-```python
-# Example to understand bound methods:
-task = Task(main(), loop)
-
-# task.step is a BOUND METHOD - it already knows its task instance
-callback = task.step
-# callback is now: step method with self=task already attached
-
-# When you call it:
-callback()  # ← No need to pass self! It's already bound to task
-# This is equivalent to: task.step()
-```
-
-**Visual representation:**
-
-```
-Task objects (hold state):          Ready queue (stores bound methods):
-┌─────────────────────┐
-│ Task for main()     │             ┌──────────────────────────┐
-│  - coro: main()     │────────────▶│ <bound method>           │
-│  - result: None     │             │   step of Task@0x1234    │
-│  - done: False      │             │   (self already attached)│
-└─────────────────────┘             └──────────────────────────┘
-
-When event loop runs:
-  callback = ready.popleft()  →  Gets bound method step
-  callback()                   →  Calls step(self=task automatically)
-                                   which advances main()
-```
-
-### The Main Loop
+### Step 2: The Main Loop
 
 ```python
 class EventLoop:
     def __init__(self):
-        self.ready = deque()    # Callbacks ready to run
-        self.scheduled = []     # Timers (min-heap)
-        self.selector = epoll() # I/O watcher
+        self.ready = deque()      # Callbacks ready to run
+        self.scheduled = []       # Timers (min-heap)
+        self.selector = epoll()   # I/O watcher
+        self.fd_callbacks = {}    # fd -> callback mapping
+
+    def add_reader(self, fd, callback):
+        """Register callback for when fd is readable"""
+        self.selector.register(fd, READ)
+        self.fd_callbacks[fd] = callback
 
     def run_forever(self):
         while not self.stopping:
             # 1. Run all ready callbacks
-            while self.ready:  # ← While queue is NOT empty
+            while self.ready:  # While queue is NOT empty
                                # Why while? Callbacks might add more callbacks!
                                # We keep processing until truly empty
                 callback = self.ready.popleft()  # Get and remove from queue
-                try:
-                    callback() # Call it! (e.g., task.step())
-                               # This advances the state machine
-                except StopIteration as e:
-                    # Coroutine finished
-                    result = e.value
+                callback()  # Call it! (e.g., task.step())
+                            # This advances the state machine
 
             # 2. Move expired timers to ready queue
-            now = time()
-            while self.scheduled and self.scheduled[0].when <= now:
-                timer = heappop(self.scheduled)
-                self.ready.append(timer.callback)
+            due_tasks = self.get_due_timers()
+            for callback in due_tasks:
+                self.ready.append(callback)
 
-            # 3. Calculate timeout
+            # 3. Calculate timeout (time between now and next sleeper awake)
             if self.scheduled:
                 timeout = self.scheduled[0].when - now
             else:
@@ -317,7 +287,8 @@ class EventLoop:
 
             # 5. Process I/O events
             for fd, event in events:
-                self.ready.append(callbacks[fd])
+                callback = self.fd_callbacks[fd]
+                self.ready.append(callback)
 
             # Loop back...
 ```
@@ -328,170 +299,116 @@ class EventLoop:
 
 ---
 
-## 4. The Future: Connecting epoll to Coroutines
+### Step 3: Connecting I/O to the Event Loop
 
-A **Future** is a placeholder for a result that will arrive later.
+When you do I/O operations like `await reader.read()`, the following happens:
 
-**When you do `await reader.read()`:**
+**1. Register with epoll + Create a Future**
 
 ```python
-# Inside reader.read():
-async def read(self):
-    # 1. Create Future
+def read(self):
+    # Create a Future (placeholder for result)
+    # When `future.set_result(5)` is called, its callback is also called
+    # Now, the callback is None result is also None
     future = Future()
 
-    # 2. Register with epoll + link to Future
+    # Register fd with epoll + register callback
+    # Use lambda to capture the future
     loop.add_reader(
-        self.sock.fileno(),        # Watch this fd
-        self.on_readable, future   # When ready, call this callback
+        self.sock.fileno(),                    # Watch this fd
+        lambda: self.on_readable(future)       # When ready, call this callback
     )
     # NO I/O YET! Just told epoll to watch this fd
 
-    # 3. Suspend, waiting for Future
-    return await future  # Coroutine suspends here
+    # Return the Future (caller will await it)
+    return future
+```
 
+**2. When I/O is ready**
+
+```python
 def on_readable(self, future):
     # THIS callback fires when epoll detects fd is readable
-    data = self.sock.recv(1024)  # ← I/O HAPPENS HERE!
-                                 # Non-blocking because data is ready
-    future.set_result(data)  # ← Completes Future, triggers callbacks
-                             # What callback? task.step!
+    data = self.sock.recv(1024) # I/O HAPPENS HERE!
+                                # Non-blocking because data is ready
+    future.set_result(data)     # Mark Future as complete
 ```
 
-**How the callback got registered:**
+**3. Future completion triggers task resumption**
 
-When the coroutine did `await read()`, the Future was returned to Task:
+When `future.set_result(data)` is called, it needs to resume the coroutine. But how?
+
+When the Task first encountered the Future, it registered a callback:
 
 ```python
-# In Task.step():
-result = self.coro.send(None)  # Coroutine returns Future
+class Task:
+    def step(self):
+        try:
+            # Advance coroutine
+            future = self.coro.send(None)
 
-if isinstance(result, Future):
-    result.add_done_callback(self.step)  # ← Register task.step!
+            # Did we get a Future back?
+            if isinstance(future, Future):
+                # Register callback: when Future completes, put task.step back on ready queue
+                future.add_done_callback(
+                    lambda: loop.call_soon(self.step)
+                )
+
+        except StopIteration as e:
+            # Coroutine finished!
+            self.result = e.value
+            self.done = True
 ```
 
-So when `future.set_result(data)` is called:
+### Step 4: How Timers Work (asyncio.sleep)
+
+Timers work differently - they don't use epoll's file descriptor watching, but they use epoll's **timeout parameter**:
 
 ```python
-# Inside Future.set_result():
-def set_result(self, result):
-    self.result = result
-    for callback in self.callbacks:
-        callback()  # ← Just call it! Future doesn't know about queues
-```
-
-**Wait, but we don't want to call directly! We want to queue it.**
-
-The trick: The callback registered is **not** `task.step` directly, but a **wrapper**:
-
-```python
-# In Task.step():
-result = self.coro.send(None)  # Coroutine returns Future
-
-if isinstance(result, Future):
-    # Don't register task.step directly!
-    # Register a wrapper that adds to queue:
-    def wrapper():
-        loop.ready.append(lambda: self.step())
-
-    result.add_done_callback(wrapper)
-```
-
-Or more elegantly using `loop.call_soon()`:
-
-```python
-# In Task.step():
-if isinstance(result, Future):
-    result.add_done_callback(lambda: loop.call_soon(self.step))
-```
-
-Where `loop.call_soon()` is:
-
-```python
-def call_soon(self, callback):
-    self.ready.append(callback)
-```
-
-**Why this design?**
-- **Future** stays simple: just calls callbacks
-- **Event loop** controls scheduling: decides when to run callbacks
-- **Separation of concerns**: Future = completion notification, EventLoop = execution scheduling
-
-So the complete flow is:
-1. `future.set_result(data)` → calls wrapper callback
-2. Wrapper calls `loop.call_soon(task.step)`
-3. `call_soon()` adds `task.step` to `ready` queue
-4. Current callback finishes
-5. Event loop continues: `while ready:` loop processes it
-6. `task.step()` runs, resuming coroutine
-
-
-**The connection:**
-
-```
-await read() → Create Future + Register fd with epoll
-                    ↓
-            Coroutine suspends
-                    ↓
-            epoll_wait() blocks
-                    ↓
-            FD becomes readable
-                    ↓
-            Callback fires: future.set_result(data)
-                    ↓
-            Future triggers task.step callback
-                    ↓
-            Coroutine resumes with data
-```
-
-**When you do `await asyncio.sleep(1)`:**
-
-```python
-# Inside asyncio.sleep():
-async def sleep(delay):
+def sleep(delay):
     # 1. Create Future
     future = Future()
 
-    # 2. Schedule timer (NOT epoll!)
+    # 2. Schedule timer (add to scheduled heap, NOT epoll!)
     loop = asyncio.get_event_loop()
-    handle = loop.call_later(
+    loop.call_later(
         delay,                      # 1 second from now
-        future.set_result, None     # Complete Future with None
+        lambda: future.set_result(None)  # Complete Future with None
     )
-    # This adds to scheduled heap, sorted by time
 
-    # 3. Suspend, waiting for Future
-    return await future
+    # 3. Return Future (caller will await it)
+    return future
 
 # Inside call_later():
-def call_later(self, delay, callback, *args):
+def call_later(self, delay, callback):
     when = time() + delay
-    timer = Timer(when, callback, args)
-    heappush(self.scheduled, timer)  # Add to min-heap
+    timer = Timer(when, callback)
+    heappush(self.scheduled, timer)  # Add to min-heap, sorted by time
 ```
 
-**The connection:**
+**The event loop handles timers:**
 
-```
-await sleep(1) → Create Future + Add timer to scheduled heap
-                    ↓
-            Coroutine suspends
-                    ↓
-            Calculate next timer: 1 second from now
-                    ↓
-            epoll_wait(timeout=1.0) blocks
-                    ↓
-            1 second passes (timeout)
-                    ↓
-            epoll_wait() returns (no I/O, just timeout)
-                    ↓
-            Check scheduled: timer expired!
-                    ↓
-            Callback fires: future.set_result(None)
-                    ↓
-            Future triggers task.step callback
-                    ↓
-            Coroutine resumes
+```python
+def run_forever(self):
+    while not self.stopping:
+        # 1. Run ready callbacks...
+
+        # 2. Check for expired timers
+        now = time()
+        while self.scheduled and self.scheduled[0].when <= now:
+            timer = heappop(self.scheduled)
+            self.ready.append(timer.callback)  # Move to ready queue
+
+        # 3. Calculate timeout for epoll
+        if self.scheduled:
+            timeout = self.scheduled[0].when - now  # Time until next timer
+        else:
+            timeout = None  # No timers, block indefinitely
+
+        # 4. epoll_wait() with timeout
+        events = self.selector.poll(timeout)  # ← Wakes on I/O OR timeout!
+
+        # 5. Process I/O events...
 ```
 
 **Key difference:**
@@ -508,6 +425,142 @@ Timer (await sleep()):
   - Adds timer to scheduled heap
   - epoll_wait() wakes when timeout expires
   - Uses epoll's timeout parameter (no fd registration!)
+```
+
+---
+
+## Complete Example Trace
+
+Now that you understand how all the pieces work together, let's trace through a complete example.
+
+### The Code
+
+```python
+async def fetch():
+    print("Start")
+    await asyncio.sleep(1)
+    print("After sleep")
+    data = await reader.read(1024)
+    print(f"Got {len(data)} bytes")
+    return data
+
+asyncio.run(fetch())
+```
+
+### Detailed Trace with State Diagram
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant EventLoop as Event Loop
+    participant Task
+    participant Coro as State Machine
+    participant Epoll
+    participant Timer as Scheduled Queue
+    participant Ready as Ready Queue
+
+    Note over User,Ready: Phase 1 Bootstrap
+    User->>EventLoop: run fetch
+    EventLoop->>Task: Create Task
+    EventLoop->>Ready: append method
+    Ready-->>Ready: task step ready
+
+    Note over User,Ready: Phase 2 - First Execution
+    EventLoop->>Ready: popleft method
+    Ready-->>Ready: empty
+    EventLoop->>Task: call step
+    Task->>Coro: call send
+    Note over Coro: state 0 print Start
+    Note over Coro: await sleep
+    Note over Coro: change to state 1
+    Coro-->>Task: return Future
+    Task->>Task: register callback
+    Note over Timer: Timer scheduled for 1s
+    Timer-->>Timer: timer added to heap
+
+    Note over EventLoop: Ready queue empty
+    EventLoop->>Timer: Check next timer
+
+    Note over User,Ready: Phase 3 - Timer Expires
+    Note over Epoll: Timer expired
+    Epoll-->>EventLoop: empty list
+    EventLoop->>Timer: Check timers EXPIRED
+    Timer->>Timer: complete future
+    Note over Task: Callback triggered
+    Task->>Ready: schedule step
+    Ready-->>Ready: task step ready
+
+    Note over User,Ready: Phase 4 - Resume and Start I/O
+    EventLoop->>Ready: popleft method
+    Ready-->>Ready: empty
+    EventLoop->>Task: call step
+    Task->>Coro: call send
+    Note over Coro: state 1 print After sleep
+    Note over Coro: await read
+    Note over Coro: change to state 2
+    Coro-->>Task: return Future
+    Task->>Task: register callback
+    Task->>Epoll: register fd 3
+    Note over Epoll: Watching fd 3
+
+    Note over EventLoop: Ready queue empty
+    EventLoop->>Epoll: poll with no timeout
+    Note over Epoll: Thread BLOCKS
+
+    Note over User,Ready: Phase 5 - I/O Ready
+    Note over Epoll: Packet arrives on fd 3
+    Note over Epoll: fd 3 is ready
+    Epoll-->>EventLoop: fd 3 READ event
+    EventLoop->>EventLoop: call callback
+    Note over EventLoop: recv data
+    EventLoop->>EventLoop: complete future
+    Note over Task: Callback triggered
+    Task->>Ready: schedule step
+    Ready-->>Ready: task step ready
+
+    Note over User,Ready: Phase 6 - Resume and Complete
+    EventLoop->>Ready: popleft method
+    Ready-->>Ready: empty
+    EventLoop->>Task: call step
+    Task->>Coro: send data
+    Note over Coro: state 2 save data
+    Note over Coro: print result
+    Note over Coro: raise StopIteration
+    Coro-->>Task: return data
+    Task->>Task: mark complete
+    Task-->>EventLoop: done
+    EventLoop-->>User: return data
+```
+
+### Key State Transitions
+
+**State Machine States:**
+- State 0: Before first await (sleep)
+- State 1: After sleep, before second await (read)
+- State 2: After read, function complete
+
+**Ready Queue States:**
+```
+Initial:    [task.step]
+After run:  []          ← Empty, blocks on epoll
+Timer:      [task.step] ← Callback added when timer expires
+After run:  []          ← Empty again, blocks on epoll
+I/O ready:  [task.step] ← Callback added when I/O ready
+After run:  []          ← Task complete
+```
+
+**Epoll Registration:**
+```
+Initial:    {}
+After sleep: {}          ← Sleep doesn't register fd
+After I/O:   {fd=3: on_readable} ← Read registers fd
+```
+
+**Scheduled Queue:**
+```
+Initial:    []
+After sleep: [(T+1.0, callback)] ← Timer added
+After timer: []                  ← Timer removed (expired)
 ```
 
 ---
@@ -535,7 +588,7 @@ print(type(coro))  # <class 'coroutine'>
 
 **Q: Then where do Futures come from?**
 
-**A: Futures are returned BY the `.send()` method when the coroutine suspends:**
+**A: Futures are returned BY the `.send()` method when the coroutine hits a checkpoint:**
 
 ```python
 async def fetch(user_id):
@@ -545,7 +598,7 @@ async def fetch(user_id):
 
 # What actually happens:
 coro = fetch(42)            # Get coroutine (state machine)
-future = coro.send(None)    # ← Advance coroutine until first await
+future = coro.send(None)    # ← Advance coroutine until first checkpoint
                             # Inside: asyncio.sleep(1) creates a Future
                             # The await expression causes .send() to RETURN that Future
 print(type(future))         # <class 'Future'>
@@ -555,7 +608,7 @@ print(type(future))         # <class 'Future'>
 
 **Q: What does `await` do?**
 
-**A: `await` is syntactic sugar for "save state, return this awaitable":**
+**A: `await` is syntactic sugar for "change state, return this awaitable":**
 
 There are two cases:
 
@@ -567,7 +620,7 @@ First, let's see what `asyncio.sleep()` actually is:
 # asyncio.sleep() source (simplified):
 async def sleep(delay):
     future = Future()
-    loop.call_later(delay, future.set_result, None)  # Add to scheduled queue (sleepers)!
+    loop.call_later(delay, future.set_result, None)  # Add to scheduled queue!
     return await future
 
 # Generated state machine for sleep():
@@ -617,7 +670,7 @@ class FetchStateMachine:
 1. Python calls `asyncio.sleep(1)` → creates SleepStateMachine instance (coroutine)
 2. Python immediately advances that coroutine with `.send(None)` → returns Future
 3. Your state machine returns that Future to the event loop
-4. The sleep coroutine is done (it only has one await point), so it's not tracked further
+4. The sleep coroutine is done (it only has one checkpoint), so it's not tracked further
 
 **Case 2: Awaiting another async function (returns coroutine, not Future)**
 
@@ -678,7 +731,7 @@ class FetchStateMachine:
 coro_fetch = fetch()  # ← JUST creates FetchStateMachine instance
                       # Nothing has executed yet!
 
-# 2. Advance fetch() until it suspends
+# 2. Advance fetch() until it hits a checkpoint
 awaitable = coro_fetch.send(None)  # ← THIS calls FetchStateMachine.send(None)
                                     # Which executes state 0:
                                     #   - Calls other_operation() (creates coroutine)
@@ -707,7 +760,7 @@ except StopIteration as e:
 ```
 
 **Key insight:** When you `await` another async function:
-1. The outer state machine **suspends** and returns the **nested coroutine**
+1. The outer state machine **changes state** and returns the **nested coroutine**
 2. The event loop **advances the nested coroutine** until it yields a Future
 3. When the Future completes, the event loop **resumes the nested coroutine**
 4. When the nested coroutine finishes (raises StopIteration), the event loop **resumes the outer coroutine** with the result
@@ -754,207 +807,7 @@ Event loop:
 **Key takeaway:**
 - **Calling `async def foo()`** → Returns a **coroutine** (state machine)
 - **Advancing the coroutine** → May return a **Future** (at `await` points)
-- **`await x`** → Gets the result of `x` (which is usually a Future), suspends, and returns it
-
----
-
-## Complete Example Trace
-
-Now that you understand the state machine mechanics, let's trace this code.
-
-**What you write:**
-
-```python
-async def fetch():
-    print("Start")
-    await asyncio.sleep(1)
-    print("After sleep")
-    data = await reader.read(1024)
-    print(f"Got {len(data)} bytes")
-    return data
-
-asyncio.run(fetch())
-```
-
-**What Python generates (conceptually):**
-
-```python
-class FetchStateMachine:
-    def __init__(self):
-        self.state = 0
-        self.data = None  # Local variables saved here
-
-    def send(self, value):
-        if self.state == 0:
-            # First execution: run until first suspension point
-            print("Start")
-            future = asyncio.sleep(1)  # Create Future, add timer
-            self.state = 1             # Save position
-            return future              # Return to event loop
-
-        elif self.state == 1:
-            # Second execution: run until next suspension point
-            # value = None (sleep doesn't return meaningful value)
-            print("After sleep")
-            future = reader.read(1024)  # Create Future, register fd with epoll
-            self.state = 2              # Save position
-            return future               # Return to event loop
-
-        elif self.state == 2:
-            # Third execution: run to completion
-            self.data = value           # value = data from read()
-            print(f"Got {len(self.data)} bytes")
-            raise StopIteration(self.data)  # Signal function return
-```
-
-**Execution:**
-
-```
-─── Bootstrap ───────────────────────────────────────────────────
-
-asyncio.run(fetch())
-  ↓
-loop = EventLoop()              # ready = []
-task = Task(fetch())            # Creates FetchStateMachine instance
-loop.ready.append(task.step)  # ready = [task.step]
-loop.run_forever()
-
-
-─── Loop Iteration 1 ────────────────────────────────────────────
-
-1. Run ready callbacks:
-   # Starting state: ready = [task.step]
-
-   while ready:  # True, has 1 item
-     callback = ready.popleft()  # Gets task.step
-                                  # (after popleft: ready is now [])
-
-     callback()  # Executes task.step():
-       ↓
-       result = coro.send(None)  # Advance state machine
-       ↓
-       # Inside FetchStateMachine.send(), state == 0:
-       print("Start")                      # Execute code
-       future = asyncio.sleep(1)           # Create Future
-       asyncio schedules timer             # Add to scheduled heap
-       self.state = 1                      # Save position
-       return future                       # Return Future to task.step
-       ↓
-       # Back in task.step:
-       result is Future                    # Check what was returned
-       future.add_done_callback(           # Register callback
-           lambda f: loop.call_soon(task.step)  # When Future completes,
-       )                                         # add task.step to ready queue
-
-   while ready:  # False, empty → exit loop
-
-2. Current state: ready is empty []
-
-3. Check timers queue (scheduled):
-   Next entry: timer scheduled for T+1.0
-   Current time: T+0.0
-   Time until next timer: 1.0 second (still in the future)
-
-4. Calculate timeout for epoll:
-   timeout = next_timer - now = 1.0 second
-
-5. epoll_wait(timeout=1.0) ← THREAD BLOCKS
-   [Thread sleeping for up to 1 second, or until I/O ready...]
-
-
-─── 1 second passes ─────────────────────────────────────────────
-
-   epoll_wait() returns (timeout)
-
-5. Check timers: Expired!
-   future.set_result(None)        # Complete the sleep Future
-   Triggers callback
-   ready.append(task.step)      # Add callback back
-   # (after append: ready is now [task.step])
-
-
-─── Loop Iteration 2 ────────────────────────────────────────────
-
-1. Run ready callbacks:
-   # Starting state: ready = [task.step]
-
-   while ready:  # True, has 1 item
-     callback = ready.popleft()  # Gets task.step
-                                  # (after popleft: ready is now [])
-
-     callback()  # Executes task.step():
-       ↓
-       result = coro.send(None)  # Advance state machine (value=None from sleep)
-       ↓
-       # Inside FetchStateMachine.send(), state == 1:
-       print("After sleep")                # Execute code
-       future = reader.read(1024)          # Call reader.read()
-                                           # Inside reader.read():
-                                           #   - Creates Future
-                                           #   - Calls loop.add_reader(fd=3, callback)
-                                           #   - Returns Future
-       self.state = 2                      # Save position
-       return future                       # Return Future to task.step
-       ↓
-       # Back in task.step:
-       result is Future                    # Check what was returned
-       future.add_done_callback(           # Register callback
-           lambda f: loop.call_soon(task.step)  # When Future completes,
-       )                                          # add task.step to ready queue
-
-   while ready:  # False, empty → exit loop
-
-2. Current state: ready is empty []
-
-3. No timers
-
-4. epoll_wait(timeout=None) ← THREAD BLOCKS
-   [Thread sleeping until I/O...]
-
-
-─── Network packet arrives ──────────────────────────────────────
-
-   epoll_wait() returns: [(fd=3, READ)]
-
-5. Process I/O:
-   Call callback for fd=3
-     ↓
-   data = sock.recv(1024)         # Actual I/O (non-blocking, data ready)
-   future.set_result(data)        # Complete the read Future
-     ↓
-   Triggers callback
-   ready.append(task.step)
-   # (after append: ready is now [task.step])
-
-
-─── Loop Iteration 3 ────────────────────────────────────────────
-
-1. Run ready callbacks:
-   # Starting state: ready = [task.step]
-
-   while ready:  # True, has 1 item
-     callback = ready.popleft()  # Gets task.step
-                                  # (after popleft: ready is now [])
-
-     callback()  # Executes task.step():
-       ↓
-       result = coro.send(data)  # Advance state machine (value=data from read)
-       ↓
-       # Inside FetchStateMachine.send(), state == 2:
-       self.data = data                     # Save to local variable
-       print(f"Got {len(self.data)} bytes") # Execute code
-       raise StopIteration(self.data)       # Function returns
-       ↓
-       # Back in task.step:
-       except StopIteration as e:          # Catch the return
-         task.result = e.value            # Save result
-         task.done = True                 # Mark complete
-
-   while ready:  # False, empty → exit loop
-
-2. Task complete, loop exits
-   Current state: ready is empty []
-```
+- **`await x`** → Changes state, returns x; next call to `send()` resumes from the new state
 
 ---
 
@@ -968,7 +821,7 @@ loop.run_forever()
 await asyncio.sleep(1)  # Does NOT create a thread
 ```
 
-It creates a state machine suspension point. Everything runs on one thread.
+It creates a state machine checkpoint. Everything runs on one thread.
 
 ### Misconception 2: "async makes code parallel"
 
@@ -994,7 +847,7 @@ Async is **concurrency** (many tasks progressing), not **parallelism** (many tas
 await asyncio.sleep(1)
 ```
 
-- The **state machine** pauses
+- The **state machine** pauses (checkpoint reached, returns control)
 - The **thread** continues running other tasks
 - When timer expires, the state machine resumes
 
@@ -1037,7 +890,7 @@ Your code:
     Thread BLOCKS here!
     - No epoll registration
     - No Future created
-    - No suspension
+    - No checkpoint
     - Event loop CAN'T run other tasks
 ```
 
@@ -1057,7 +910,7 @@ class AsyncSocket:
             self.on_readable, future
         )
 
-        # Suspend coroutine
+        # Return control (checkpoint)
         return await future
 
     def on_readable(self, future):
@@ -1205,8 +1058,8 @@ For most Python applications, **epoll/kqueue is plenty fast**. Only consider alt
 
 1. **State Machines (Compiler)**
    - `async def` → pausable function
-   - `await` → suspension point
-   - Variables saved across suspensions
+   - `await` → checkpoint (change state + return control)
+   - Variables saved across checkpoints
 
 2. **epoll (Kernel)**
    - Efficiently watches many file descriptors
