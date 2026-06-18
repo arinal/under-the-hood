@@ -6,6 +6,15 @@ How does YouTube do it? Netflix? Twitch?
 
 Let's build one.
 
+> This is the third document in a series. [fundamentals.md](fundamentals.md)
+> explains how a frame is compressed; [implementation.md](implementation.md)
+> builds a real decoder (the working MPEG-1 one in
+> [`src/video/decoder/`](../../src/video/decoder/))
+> that turns those bits back into pixels. Streaming is the layer *above* the
+> codec: it's about chopping an already-encoded video into pieces and serving
+> them over HTTP. The key insight is that streaming barely cares which codec the
+> segments contain — it's plumbing around the decoder, not part of it.
+
 ## The Mystical Behavior
 
 **What you might think:**
@@ -281,7 +290,7 @@ Client starts playing:
    ↓
    Measured bandwidth: 700KB / 0.2s = 3.5 MB/s = 28 Mbps
    ↓
-   Decode segment (H.264 decoder, like we built!)
+   Decode segment (with a decoder like the one we built in implementation.md)
    ↓
    Play 2 seconds of video
 
@@ -960,7 +969,7 @@ Serve with HTTP (nginx or any static file server)
     ↓
 Client requests segments
     ↓
-Decode and play (H.264 decoder we built)
+Decode and play (the decoder we built in implementation.md)
     ↓
 Measure bandwidth, adapt quality
     ↓
@@ -993,8 +1002,10 @@ play(decode(segment))
 **That's all there is.**
 
 You've now built:
-1. Video decoder (from `video-implementation.md`)
-2. Video compression understanding (from `video-fundamentals.md`)
+1. Video decoder (from [implementation.md](implementation.md)) — a real,
+   working MPEG-1 decoder verified against ffmpeg, in
+   [`src/video/decoder/`](../../src/video/decoder/)
+2. Video compression understanding (from [fundamentals.md](fundamentals.md))
 3. Video streaming server (from this document)
 
 **You understand YouTube.**

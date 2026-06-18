@@ -1,0 +1,15 @@
+# Zig build artifacts
+zig-cache/
+.zig-cache/
+zig-out/
+
+# Decoded output
+*.ppm
+*.yuv
+
+# Large sample media (regenerate with ffmpeg)
+*.mp4
+*.mov
+*.avi
+*.mkv
+*.m1v

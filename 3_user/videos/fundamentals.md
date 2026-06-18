@@ -19,6 +19,22 @@ Your 200 MB file should be **56 GB**. That's **280:1 compression**.
 
 How? Let's trace exactly what happens to the pixels.
 
+> **This is not hand-waving.** Everything below is backed by a decoder we built
+> from scratch and verified frame-for-frame against ffmpeg — see
+> [`src/video/decoder/`](../../src/video/decoder/)
+> and the companion docs [implementation.md](implementation.md) (building it)
+> and [streaming.md](streaming.md) (serving it).
+>
+> One honest caveat up front: these notes use **H.264** as the running example
+> (it's what your `.mp4` files actually are), but the *working* decoder targets
+> **MPEG-1**, which is much easier to implement. Every stage you'll read about —
+> YUV, the DCT, quantization, entropy coding, I/P frames, motion compensation —
+> is shared between the two. What differs is H.264's *entropy coding*
+> (CABAC/CAVLC) and its spatial intra prediction, which are dramatically harder
+> to get right. MPEG-1 keeps the entire I-frame/P-frame story with tractable
+> Huffman-style tables, so it's the one we got working end to end. Read "H.264"
+> below as "the family of codecs that all work this way."
+
 ## The Mystical Behavior
 
 **What you expect:** A series of pictures formatted as RGB.
@@ -445,8 +461,12 @@ F(0,0) = (1/4) × (1/√2) × (1/√2) × Σ Σ 128 × cos(0) × cos(0)
        = (1/8) × 2048
        = 256
 
-Wait, that's 256, not 42? Different normalization! With H.264 integer DCT:
-F(0,0) ≈ (sum of all pixels) / 4 = (128 × 16) / 4 = 512 / 12 ≈ 42
+That 256 is the DC term under the textbook orthonormal DCT. Real codecs use a
+scaled integer DCT, so the *number* differs (MPEG-1, for instance, codes the
+intra DC at a fixed step of 8). The exact constant doesn't matter for intuition;
+what matters is that **F(0,0) is just the block's average brightness** and every
+other coefficient is zero for a flat block. We'll write it as 42 below to keep
+the running example readable — treat it as "the DC value," not a literal.
 
 Calculate F(0,1) - horizontal low frequency:
 F(0,1) = (1/4) × (1/√2) × 1 × Σ Σ 128 × cos(0) × cos((2y+1)π/8)
@@ -482,10 +502,8 @@ Pixels (varying brightness):
 └─────────────────────┘
 
 Calculate F(0,0) - DC coefficient:
-F(0,0) = (sum of all pixels) / normalizer
-       = (128+135+148+152+130+142+155+157+...) / normalizer
-       = ~2240 / normalizer
-       ≈ 42  (with H.264 integer DCT scaling)
+F(0,0) = average brightness of the block (same role as before)
+       ≈ 42  (using the same "call it 42" convention)
 
 Calculate F(0,1) - horizontal low frequency:
 Now the cos terms DON'T cancel because pixels vary!
@@ -1324,3 +1342,29 @@ The DCT is a formula. The quantization is division. The entropy coding is patter
 All of it—every single step—is pure logic.
 
 **That's video compression.**
+
+## Postscript: we actually built this
+
+None of the above is a thought experiment. The decoder in
+[`src/video/decoder/`](../../src/video/decoder/)
+implements every stage — bitstream parsing, VLC entropy decode, inverse
+quantization, inverse DCT, intra reconstruction, and motion-compensated P-frames
+— and its output matches ffmpeg **to within a max per-pixel difference of ~4**
+(pure floating-point IDCT rounding), with **no drift across P-frames**. That
+last point is the real proof the temporal story above is correct: if motion
+compensation or residual addition were wrong, the error would compound
+frame-over-frame instead of staying flat.
+
+You can watch it decode in real time — it opens an SDL2 window and renders each
+frame:
+
+```bash
+cd src/video/decoder
+ffmpeg -i your_video.mp4 -c:v mpeg1video -bf 0 -g 12 -qscale:v 4 -an -f mpeg1video clip.m1v
+zig build run -- --play clip.m1v
+```
+
+The two companion documents take it from here:
+- [implementation.md](implementation.md) — building the decoder, and the bugs
+  that the "no magic" principle had to survive contact with.
+- [streaming.md](streaming.md) — serving the decoded video over a network.
